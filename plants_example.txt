@@ -1,0 +1,5 @@
+# one species per line; lines starting with # are ignored
+Curcuma longa
+Ocimum tenuiflorum
+Ginkgo biloba
+Catharanthus roseus
