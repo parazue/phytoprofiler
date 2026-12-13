@@ -192,7 +192,7 @@ def show_fig(fig, title: str | None = None):
     t = title or (fig.layout.title.text if fig.layout.title and fig.layout.title.text else None)
     if t:
         S.figs[t] = fig
-     st.plotly_chart(fig, use_container_width=True)
+  st.plotly_chart(fig, use_container_width=True)
 
 
 def run_parallel(func, items, label: str, workers: int = 4) -> list:
