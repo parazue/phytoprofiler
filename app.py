@@ -1,7 +1,5 @@
 """PhytoProfiler - computational phytochemical profiling & metabolomics suspect-library builder.
 
-Single-file Streamlit entry point. Replaces app.py in the repository root.
-
 Started by app.py (web) or desktop/launcher.py (standalone).
 Works for any plant species. All data sources are free/public.
 """
@@ -747,8 +745,12 @@ def _tab_6():
     if c2.button("Search MassBank for measured spectra"):
         res = run_parallel(lambda k: spectra.massbank_lookup(F, k), sub["std_inchikey"].tolist(),
                            "Searching MassBank…", int(M["settings"].get("workers", 4)))
-        mb = pd.DataFrame([r if r and "_error" not in r else {"massbank_n": 0, "massbank_status": "failed"}
-                           for r in res])
+        mb = pd.DataFrame([r if isinstance(r, dict) and "_error" not in r
+                           else {"massbank_n": 0, "massbank_status": "failed"} for r in res])
+        for c in ("massbank_n", "massbank_accessions", "massbank_ion_modes",
+                  "massbank_collision_energies", "massbank_status"):
+            if c not in mb:
+                mb[c] = 0 if c == "massbank_n" else ""
         mb.insert(0, "compound_id", sub["compound_id"].tolist())
         lib = lib.drop(columns=[c for c in mb.columns if c != "compound_id" and c in lib]).merge(
             mb, on="compound_id", how="left")
@@ -960,7 +962,11 @@ def _tab_bio():
         names = M.get("search_names") or [M["species"]]
         res = run_parallel(lambda n: bioactivity.literature(F, n, names, extra), sub["name"].tolist(),
                            "Searching Europe PMC…", workers)
-        lit = pd.DataFrame([r if r and "_error" not in r else {"epmc_hits": None} for r in res])
+        lit = pd.DataFrame([r if isinstance(r, dict) and "_error" not in r else {"epmc_hits": None}
+                            for r in res])
+        for c in ("epmc_hits", "epmc_top_papers", "epmc_query"):
+            if c not in lit:
+                lit[c] = None
         lit.insert(0, "compound_id", sub["compound_id"].tolist())
         lib = T["library"]
         lib = lib.drop(columns=[c for c in lit.columns if c != "compound_id" and c in lib]).merge(
@@ -1014,6 +1020,9 @@ def _tab_bio():
             show_fig(px.bar(top, x="compounds", y="target", orientation="h", color="best_pchembl",
                             color_continuous_scale="Viridis", title="Most frequent targets (filtered)"))
             st.dataframe(f.sort_values("pchembl", ascending=False), use_container_width=True, height=320)
+        if bio.empty:
+            st.info("No bioactivity records for the current working set.")
+            return
         summ = (bio.sort_values("pchembl", ascending=False).groupby("compound_id")
                 .agg(n_activities=("target", "size"),
                      top_targets=("target", lambda s: "; ".join(list(dict.fromkeys(s))[:5])),
@@ -1040,6 +1049,9 @@ def _tab_drug():
     if st.button("Compute drug-likeness", type="primary") or ("QED" not in T["library"] and len(T["library"]) < 3000):
         lib = T["library"]
         dlk = pd.DataFrame([druglike.profile(s) for s in lib["std_smiles"]])
+        if "QED" not in dlk:
+            st.error("No structures could be profiled; check the curated library in step 3.")
+            return
         lib = lib.drop(columns=[c for c in dlk.columns if c in lib])
         T["library"] = pd.concat([lib.reset_index(drop=True), dlk], axis=1)
     lib = T["library"]
@@ -1414,20 +1426,37 @@ def _tab_netpharm():
         return
     dis = st.selectbox("Disease", hits, format_func=lambda h: f"{h['name']} ({h['id']})")
     min_ot = st.slider("Min Open Targets association score", 0.0, 1.0, 0.2, 0.05)
-    if st.button("Build network", type="primary"):
+    tids = sorted(b["target_chembl_id"].dropna().unique()) if "target_chembl_id" in b else []
+    if st.button("Build network", type="primary", disabled=not len(tids)):
         M["settings"]["disease"] = dis
         with st.spinner("Disease targets (Open Targets)…"):
             dt = netpharm.disease_targets(F, dis["id"])
-        tids = sorted(b["target_chembl_id"].dropna().unique())
+        if dt is None or dt.empty:
+            st.warning(f"Open Targets returned no targets for {dis['name']}. Try another disease term, or "
+                       "check the connection and run it again.")
+            return
         tg = run_parallel(lambda t: netpharm.chembl_target_genes(F, t), tids, "Mapping targets to genes…", 4)
-        tmap = pd.DataFrame([x for x in tg if x and "_error" not in x]).explode("genes").dropna(subset=["genes"])
+        rows = [x for x in tg if isinstance(x, dict) and "_error" not in x and x.get("genes")]
+        if not rows:
+            st.warning(f"None of the {len(tids)} ChEMBL targets could be mapped to a human gene symbol. "
+                       "This usually means the targets are cell lines or protein complexes rather than single "
+                       "proteins. Lower the pChEMBL threshold or untick 'Exact compounds only' to widen the set.")
+            return
+        tmap = pd.DataFrame(rows).explode("genes").dropna(subset=["genes"])
         ct = b.merge(tmap[["target_chembl_id", "genes"]], on="target_chembl_id").rename(columns={"genes": "gene"})
+        if ct.empty:
+            st.warning("No compound-to-gene links survived the filters. Lower the pChEMBL threshold.")
+            return
         ct = (ct.sort_values("pchembl", ascending=False)
               .groupby(["compound_id", "name", "gene"], as_index=False)
               .agg(best_pchembl=("pchembl", "max"), basis=("basis", "first"), activity_type=("type", "first")))
         T["compound_targets"] = ct
         T["disease_targets"] = dt
         sync_log()
+    if not len(tids):
+        st.warning("No ChEMBL targets pass the current filters, so there is nothing to map. Lower the minimum "
+                   "pChEMBL, untick 'Exact compounds only', or widen the compound class focus in the sidebar.")
+        return
     ct, dt = df("compound_targets"), df("disease_targets")
     if ct is None or dt is None:
         return
