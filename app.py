@@ -1,11 +1,14 @@
 """PhytoProfiler - computational phytochemical profiling & metabolomics suspect-library builder.
 
-Run:  streamlit run app.py
+Single-file Streamlit entry point. Replaces app.py in the repository root.
+
+Started by app.py (web) or desktop/launcher.py (standalone).
 Works for any plant species. All data sources are free/public.
 """
 from __future__ import annotations
 
 import json
+import os
 
 import networkx as nx
 import numpy as np
@@ -37,7 +40,18 @@ HIDE_CHROME = """<style>
 st.markdown(HIDE_CHROME, unsafe_allow_html=True)
 
 
+DESKTOP = os.environ.get("PHYTOPROFILER_DESKTOP") == "1"
+SECRETS_FILE = _Path(".streamlit") / "secrets.toml"
+
+
 def _secret(section: str) -> dict:
+    if DESKTOP:
+        try:
+            import tomllib
+            return tomllib.loads(SECRETS_FILE.read_text(encoding="utf-8")).get(section, {}) \
+                if SECRETS_FILE.exists() else {}
+        except Exception:  # noqa: BLE001
+            return {}
     try:
         v = st.secrets.get(section, {})
         return {k: (dict(x) if hasattr(x, "keys") else x) for k, x in dict(v).items()}
@@ -75,16 +89,20 @@ def _login_gate() -> dict:
             return u
     st.title("🌿 PhytoProfiler")
     if not USERS:
-        st.error("No user accounts are configured, so the app is locked.")
-        st.markdown("Create the first **admin** account below, copy the text it produces, and paste it into "
+        if not DESKTOP:
+            st.error("No user accounts are configured, so the app is locked.")
+        if DESKTOP:
+            st.markdown("Welcome! Create the first **admin** account for this computer.")
+        else:
+          st.markdown("Create the first **admin** account below, copy the text it produces, and paste it into "
                     "the app's **Secrets** (Streamlit Cloud → your app → ⋮ → Settings → Secrets) or into "
                     "`.streamlit/secrets.toml`. Only the app owner can edit Secrets, so this page cannot be "
                     "used to break in. It disappears once accounts exist.")
         with st.form("setup"):
             c1, c2 = st.columns(2)
             un = c1.text_input("Admin username (a-z, 0-9, _ -)").strip().lower()
-            nm = c2.text_input("Full name")
-            pw1 = c1.text_input("Password", type="password")
+            nm = c2.text_input("Full name", key="setup_name")
+            pw1 = c1.text_input("Password", type="password", key="setup_pw")
             pw2 = c2.text_input("Repeat password", type="password")
             go = st.form_submit_button("Generate secrets", type="primary")
         if go:
@@ -97,19 +115,29 @@ def _login_gate() -> dict:
             elif pw1 != pw2:
                 st.error("Passwords do not match")
             else:
-                st.code("[security]\n"
+                _setup_block = ("[security]\n"
                         f'project_key = "{security.new_key()}"\n'
                         "session_timeout_min = 30\nmax_attempts = 5\nlockout_min = 15\nconfidential_mode = false\n\n"
                         f"[users.{un}]\n"
                         f'name = "{(nm or un).replace(chr(34), "")}"\n'
                         'role = "admin"\n'
-                        f'password_hash = "{security.hash_password(pw1)}"\n', language="toml")
-                st.success("Paste this into Secrets and save; the app restarts with login enabled. Keep a private "
-                           "copy of project_key: encrypted project files cannot be opened without it.")
+                        f'password_hash = "{security.hash_password(pw1)}"\n')
+                st.code(_setup_block, language="toml")
+                if DESKTOP:
+                    SECRETS_FILE.parent.mkdir(exist_ok=True)
+                    if not SECRETS_FILE.exists():
+                        SECRETS_FILE.write_text(_setup_block, encoding="utf-8")
+                        security.audit(un, "first admin created (desktop)")
+                    st.success("Account created on this computer. Keep a private copy of the project_key shown "
+                               "above. Click Continue to sign in.")
+                    st.button("Continue to sign in")
+                else:
+                    st.success("Paste this into Secrets and save; the app restarts with login enabled. Keep a "
+                               "private copy of project_key: encrypted project files cannot be opened without it.")
         st.stop()
     with st.form("login", clear_on_submit=False):
-        un = st.text_input("Username").strip().lower()
-        pw = st.text_input("Password", type="password")
+        un = st.text_input("Username", key="login_user").strip().lower()
+        pw = st.text_input("Password", type="password", key="login_pw")
         ok = st.form_submit_button("Sign in", type="primary")
     if ok and un:
         wait = security.locked_for(un)
@@ -827,8 +855,8 @@ def _tab_9():
         cols = list(feats.columns)
         guess = lambda keys: next((i for i, c in enumerate(cols) if any(k in c.lower() for k in keys)), 0)
         c1, c2, c3, c4 = st.columns(4)
-        mzc = c1.selectbox("m/z column", cols, index=guess(["m/z", "mz", "mass"]))
-        rtc = c2.selectbox("RT column", ["(none)"] + cols, index=guess(["rt", "retention"]) + 1)
+        mzc = c1.selectbox("m/z column", cols, index=guess(["m/z", "mz", "mass"]), key="fm_mz")
+        rtc = c2.selectbox("RT column", ["(none)"] + cols, index=guess(["rt", "retention"]) + 1, key="fm_rt")
         ppm = c3.number_input("Tolerance (ppm)", 0.5, 50.0, 5.0, 0.5)
         pol = c4.radio("Polarity", ["pos", "neg"], horizontal=True)
         if st.button("Match", type="primary"):
@@ -968,7 +996,7 @@ def _tab_bio():
         bio = bio[bio["compound_id"].isin(work_lib()["compound_id"])]
         kw = st.text_input("Filter targets (comma-separated keywords)",
                            placeholder="monoamine oxidase, acetylcholinesterase, dopamine, synuclein, LRRK2")
-        human = st.checkbox("Human targets only", True)
+        human = st.checkbox("Human targets only", True, key="bio_human")
         minp = st.slider("Minimum pChEMBL", 4.0, 9.0, 5.0, 0.5)
         f = bio[bio["pchembl"].fillna(0) >= minp]
         if human:
@@ -1152,15 +1180,35 @@ def _tab_compare():
 # ---------------------------------------------------------------------------
 # Experimental statistics
 # ---------------------------------------------------------------------------
-@st.cache_data(show_spinner="Pre-processing…")
+def _memo(name: str, parts: tuple, fn, spinner: str):
+    """Small per-session cache (st.cache_data needs source code, which compiled builds do not ship)."""
+    import hashlib
+    h = hashlib.sha1(name.encode())
+    for p in parts:
+        if isinstance(p, (pd.DataFrame, pd.Series)):
+            h.update(pd.util.hash_pandas_object(p, index=True).values.tobytes())
+            h.update(str(list(getattr(p, "columns", [p.name]))).encode())
+        else:
+            h.update(repr(p).encode())
+    store = S.setdefault("_memo", {})
+    k = h.hexdigest()
+    if k not in store:
+        with st.spinner(spinner):
+            store[k] = fn()
+        if len(store) > 12:
+            store.pop(next(iter(store)))
+    return store[k]
+
+
 def _preprocess_cached(X, meta, br, mp, rsd, imp, norm, tr, sc):
-    return stats.preprocess(X, meta, blank_ratio=br, min_present=mp, qc_rsd=rsd, impute=imp,
-                            norm=norm, transform=tr, scale=sc)
+    return _memo("pre", (X, meta, br, mp, rsd, imp, norm, tr, sc),
+                 lambda: stats.preprocess(X, meta, blank_ratio=br, min_present=mp, qc_rsd=rsd, impute=imp,
+                                          norm=norm, transform=tr, scale=sc), "Pre-processing...")
 
 
-@st.cache_data(show_spinner="PLS-DA with cross-validation and permutations…")
 def _plsda_cached(Xs, g, ncomp, nperm):
-    return stats.plsda(Xs, g, ncomp, nperm)
+    return _memo("pls", (Xs, g, ncomp, nperm), lambda: stats.plsda(Xs, g, ncomp, nperm),
+                 "PLS-DA with cross-validation and permutations...")
 
 
 def _guess_type(name: str) -> str:
@@ -1186,8 +1234,8 @@ def _tab_stats():
     guess = lambda keys, d=0: next((i for i, c in enumerate(cols) if any(k in c.lower() for k in keys)), d)
     c1, c2, c3 = st.columns(3)
     idc = c1.selectbox("Feature ID column", cols, index=guess(["row id", "feature", "id", "alignment"]))
-    mzc = c2.selectbox("m/z column", ["(none)"] + cols, index=guess(["m/z", "mz"], -1) + 1)
-    rtc = c3.selectbox("RT column", ["(none)"] + cols, index=guess(["retention", "rt"], -1) + 1)
+    mzc = c2.selectbox("m/z column", ["(none)"] + cols, index=guess(["m/z", "mz"], -1) + 1, key="stats_mz")
+    rtc = c3.selectbox("RT column", ["(none)"] + cols, index=guess(["retention", "rt"], -1) + 1, key="stats_rt")
     numeric = [c for c in cols if c not in (idc, mzc, rtc) and pd.api.types.is_numeric_dtype(raw[c])]
     area = [c for c in numeric if "area" in c.lower()] or [c for c in numeric if "height" in c.lower()] or numeric
     samples = st.multiselect("Sample intensity columns", numeric, default=area)
@@ -1345,7 +1393,7 @@ def _tab_netpharm():
     minp = c1.slider("Min pChEMBL for a compound-target link", 4.0, 9.0, 6.0, 0.5,
                      help="6 = 1 µM; 5 = 10 µM")
     exact_only = c2.checkbox("Exact compounds only (no analogue data)", False)
-    human = c3.checkbox("Human targets only", True)
+    human = c3.checkbox("Human targets only", True, key="np_human")
     b = bio[bio["pchembl"].fillna(0) >= minp]
     if human:
         b = b[b["organism"] == "Homo sapiens"]
@@ -1495,8 +1543,8 @@ def _tab_admin():
         st.caption("Generates a block to append to Secrets. Passwords are hashed here and never stored in plain text.")
         with st.form("add_user"):
             c1, c2, c3 = st.columns(3)
-            un = c1.text_input("Username").strip().lower()
-            nm = c2.text_input("Full name")
+            un = c1.text_input("Username", key="adduser_user").strip().lower()
+            nm = c2.text_input("Full name", key="adduser_name")
             rl = c3.selectbox("Role", ["member", "viewer", "admin"],
                               help="member: run & download data · viewer: look only · admin: everything incl. "
                                    "methods, audit and all projects")
@@ -1512,8 +1560,14 @@ def _tab_admin():
             elif probs:
                 st.error("Password needs " + ", ".join(probs))
             else:
-                st.code(f"[users.{un}]\nname = \"{(nm or un).replace(chr(34), '')}\"\nrole = \"{rl}\"\n"
-                        f"password_hash = \"{security.hash_password(p1)}\"\n", language="toml")
+                _blk = (f"[users.{un}]\nname = \"{(nm or un).replace(chr(34), '')}\"\nrole = \"{rl}\"\n"
+                        f"password_hash = \"{security.hash_password(p1)}\"\n")
+                if DESKTOP:
+                    with open(SECRETS_FILE, "a", encoding="utf-8") as _f:
+                        _f.write("\n" + _blk)
+                    st.success(f"User {un} added on this computer.")
+                else:
+                    st.code(_blk, language="toml")
                 audit("user block generated", f"{un} ({rl})")
                 st.caption("Append to Secrets and save. To remove someone, delete their block from Secrets.")
     log = pd.DataFrame(security.read_audit())
